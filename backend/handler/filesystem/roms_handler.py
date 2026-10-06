@@ -77,6 +77,7 @@ from utils.rom_patcher import is_patch_file_name
 
 from .base_handler import (
     LANGUAGES_BY_SHORTCODE,
+    LISTED_LANGUAGES_BY_SHORTCODE,
     REGIONS_BY_SHORTCODE,
     TRANSLATION_TAG,
     FSHandler,
@@ -528,11 +529,12 @@ class FSRomsHandler(FSHandler):
         )
 
     def parse_tags(self, fs_name: str) -> ParsedTags:
-        tags = [
-            chunk.strip()
-            for tag in (m[0] or m[1] for m in GENERIC_TAG_REGEX.findall(fs_name))
-            for chunk in tag.split(",")
-        ]
+        groups = [m[0] or m[1] for m in GENERIC_TAG_REGEX.findall(fs_name)]
+        tags = [chunk.strip() for tag in groups for chunk in tag.split(",")]
+        # The chunks of a comma list, the form No-Intro names languages in
+        listed = {
+            chunk.strip() for tag in groups if "," in tag for chunk in tag.split(",")
+        }
 
         regions, languages, other_tags = [], [], []
         version = revision = ""
@@ -547,6 +549,10 @@ class FSRomsHandler(FSHandler):
             # Language by exact code, for the same reason
             if raw_tag in LANGUAGES_BY_SHORTCODE.keys():
                 languages.append(LANGUAGES_BY_SHORTCODE[raw_tag])
+                continue
+
+            if raw_tag in listed and raw_tag in LISTED_LANGUAGES_BY_SHORTCODE:
+                languages.append(LISTED_LANGUAGES_BY_SHORTCODE[raw_tag])
                 continue
 
             # Read before the language pass: a translated game is playable in
