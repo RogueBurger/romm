@@ -23,7 +23,6 @@ import { AUTOSAVE_SLOT } from "@/services/api/save";
 import type { DetailedRom } from "@/stores/roms";
 import { colorCanvas } from "@/tokens";
 import type { RuffleSourceAPI } from "@/types/ruffle";
-import { getDownloadPath } from "@/utils";
 import {
   readRuffleSaves,
   decodeRuffleStorage,
@@ -37,6 +36,7 @@ import {
   type RuffleSaves,
   type RuffleStorage,
 } from "@/utils/ruffleSaves";
+import { getRuffleSource, type RuffleSource } from "@/utils/ruffleSource";
 import type { PlayerSaveFile } from "@/utils/saveSync";
 
 const RUFFLE_VERSION = "0.2.0-nightly.2025.8.14";
@@ -80,8 +80,9 @@ window.RufflePlayer = window.RufflePlayer || {};
 const { romId, heroRom, title, platformLabel } = usePlayerHero(rom);
 
 let player: RufflePlayer | null = null;
+let source: RuffleSource = { url: "" };
 let swfUrl = "";
-const host = window.location.hostname;
+let host = window.location.hostname;
 
 // Nothing is running, so drop the guard and the input mute the launch armed.
 function abortPlay() {
@@ -177,13 +178,28 @@ function mountPlayer(): boolean {
     letterbox: "on",
     openUrlMode: "confirm",
     publicPath: "/assets/ruffle/",
-    url: swfUrl,
+    ...source,
   });
   created.style.width = "100%";
   created.style.height = "100%";
   player = created;
   saveSync.resume();
   return true;
+}
+
+// No file in the game's zip is known to start it. The message stays on the
+// stage; with no player running, quitting simply leaves.
+async function showNoLaunchFile() {
+  await nextTick();
+  const ruffle = window.RufflePlayer.newest();
+  const container = document.getElementById("r-ruffle-stage");
+  if (!ruffle || !container) {
+    abortPlay();
+    return;
+  }
+  const message = ruffle.createPlayer();
+  container.appendChild(message);
+  message.displayMessage(t("play.ruffle-no-launch-file"));
 }
 
 // Ruffle writes every SharedObject as its instance goes.
@@ -197,7 +213,16 @@ async function onPlay() {
   const target = rom.value;
   if (!target || gameRunning.value) return;
   gameRunning.value = true;
-  swfUrl = getDownloadPath({ rom: target, purpose: "play" });
+  try {
+    source = await getRuffleSource(target);
+  } catch {
+    await showNoLaunchFile();
+    return;
+  }
+  swfUrl = source.url;
+  // Ruffle files SharedObjects under the SWF's own host: for a zipped game,
+  // the host it was originally served from, not this page's.
+  host = new URL(swfUrl, document.baseURI).hostname;
 
   await prepareSaves(target);
   if (!alive.value || !gameRunning.value) return;
