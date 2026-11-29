@@ -22,6 +22,7 @@ interface DiscFile {
   id: number;
   file_name: string;
   category?: RomFileCategory | null;
+  is_top_level?: boolean;
 }
 
 // Media uploaded into a folder rom's subdirectory becomes one of the rom's
@@ -36,8 +37,12 @@ const NON_BOOTABLE_CATEGORIES: readonly RomFileCategory[] = [
 ];
 
 function isBootableFile(file: DiscFile): boolean {
-  // A file scanned before categories existed carries none, so absence boots.
-  return !file.category || !NON_BOOTABLE_CATEGORIES.includes(file.category);
+  // A file scanned before categories existed carries none, so absence boots,
+  // but only at the top of the folder: a subfolder named after no category
+  // holds extras kept beside the game (e-Reader cards, readmes), and the API
+  // sorts by bare file name, so one of those would otherwise boot first.
+  if (!file.category) return file.is_top_level !== false;
+  return !NON_BOOTABLE_CATEGORIES.includes(file.category);
 }
 
 // Falls back to every file when media is all the rom has, so the player is
