@@ -18,6 +18,7 @@ import storePlaying from "@/stores/playing";
 import { type DetailedRom } from "@/stores/roms";
 import type { Events } from "@/types/emitter";
 import { getSupportedEJSCores } from "@/utils";
+import { bootableFiles } from "@/v2/utils/playerDisc";
 import CacheDialog from "@/views/Player/EmulatorJS/CacheDialog.vue";
 import Player from "@/views/Player/EmulatorJS/Player.vue";
 import { exitEmulatorOnce, installIOSFullscreenShim } from "./utils";
@@ -234,7 +235,7 @@ onMounted(async () => {
     selectedDisc.value = storedDiscId;
   } else {
     if (storedDisc) localStorage.removeItem(`player:${rom.value.id}:disc`);
-    selectedDisc.value = rom.value.files[0]?.id ?? null;
+    selectedDisc.value = bootableFiles(rom.value.files)[0]?.id ?? null;
   }
 
   const storedCore = localStorage.getItem(
@@ -461,7 +462,7 @@ function openCacheDialog() {
               <!-- Configuration Section -->
               <!-- Disc Selector -->
               <v-select
-                v-if="rom.files.length > 1"
+                v-if="bootableFiles(rom.files).length > 1"
                 v-model="selectedDisc"
                 class="mb-3"
                 hide-details
@@ -471,7 +472,7 @@ function openCacheDialog() {
                 clearable
                 :label="t('rom.file')"
                 :items="
-                  rom.files.map((f) => ({
+                  bootableFiles(rom.files).map((f) => ({
                     title: f.file_name,
                     value: f.id,
                   }))

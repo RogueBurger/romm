@@ -148,6 +148,27 @@ describe("bootableFiles", () => {
 
     expect(bootableFiles(release)).toEqual(release);
   });
+
+  it("drops uncategorised files below the top of the folder", () => {
+    // e-Reader cards kept in a "cards/" subfolder sort ahead of the cart.
+    const card = {
+      ...file(1, "Air Hockey-e (USA) (Strip 1).raw"),
+      is_top_level: false,
+    };
+    const cart = {
+      ...file(2, "e-Reader (USA).gba", "game"),
+      is_top_level: true,
+    };
+
+    expect(bootableFiles([card, cart])).toEqual([cart]);
+    expect(defaultDisc([card, cart])).toBe(2);
+  });
+
+  it("still boots an uncategorised top-level file", () => {
+    const loose = { ...file(1, "Game.gba"), is_top_level: true };
+
+    expect(bootableFiles([loose])).toEqual([loose]);
+  });
 });
 
 describe("bootDiscId", () => {
