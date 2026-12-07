@@ -39,6 +39,7 @@ from sqlalchemy.orm import (
     Mapper,
     QueryableAttribute,
     Session,
+    aliased,
     joinedload,
     load_only,
     raiseload,
@@ -51,6 +52,7 @@ from sqlalchemy.sql.elements import ColumnElement, UnaryExpression
 from sqlalchemy.sql.selectable import Select
 
 from adapters.services.sigil import SIGIL_FILE_COLUMNS
+from config import MAIN_SIBLING_DEFAULT_USER
 from config.config_manager import config_manager as cm
 from decorators.database import INJECTED_SESSION, begin_session
 from exceptions.database_exceptions import RomFileOwnerChangedError
@@ -102,6 +104,7 @@ from models.rom import (
     compute_search_titles,
     fold_search_title,
 )
+from models.user import User
 from utils import get_version
 from utils.age_ratings import MIN_AGE_SOURCE_COLUMNS, compute_min_age
 from utils.arcade_platforms import PLAYABLE_ARCADE_SET_PLATFORMS
@@ -591,9 +594,11 @@ def _representative_order(
     region_rank: ColumnElement[Any],
     fs_name_no_ext: ColumnElement[Any] | QueryableAttribute[Any],
     rom_id: ColumnElement[Any] | QueryableAttribute[Any],
+    default_main_sibling: ColumnElement[Any] | QueryableAttribute[Any] | None = None,
 ) -> list[ColumnElement[Any]]:
-    """Order a group's versions by the user's pick, then a full release, then the
-    configured region priority, then the filename, then the id.
+    """Order a group's versions by the user's pick, then the default user's pick
+    (MAIN_SIBLING_DEFAULT_USER), then a full release, then the configured region
+    priority, then the filename, then the id.
     """
     order: list[ColumnElement[Any]] = [
         prerelease_rank.asc(),
@@ -603,6 +608,9 @@ def _representative_order(
         # representative change from one query to the next.
         rom_id.asc(),
     ]
+    if default_main_sibling is not None:
+        # Decides only where the user has picked nothing, so it sorts second.
+        order.insert(0, func.coalesce(cast(default_main_sibling, Integer), 0).desc())
     if is_main_sibling is not None:
         # NULL (no rom_user row) sorts with false, after the picked version.
         order.insert(0, func.coalesce(cast(is_main_sibling, Integer), 0).desc())
@@ -1090,6 +1098,60 @@ class DBRomsHandler(DBBaseHandler):
 
         return buckets
 
+    @begin_session
+    def get_default_main_sibling_user_id(
+        self, session: Session = INJECTED_SESSION
+    ) -> int | None:
+        """The user whose main-sibling choices stand in for users who made none.
+
+        Named by MAIN_SIBLING_DEFAULT_USER. None when that is unset or names no
+        user, which leaves every user with only their own choices.
+        """
+        if not MAIN_SIBLING_DEFAULT_USER:
+            return None
+        return session.scalar(
+            select(User.id).where(User.username == MAIN_SIBLING_DEFAULT_USER)
+        )
+
+    def _default_main_sibling_user(
+        self, user_id: int | None, session: Session | None = None
+    ) -> int | None:
+        """The default user's id when their picks stand in for `user_id`'s, else None.
+
+        Without a session, the lookup runs in one of its own.
+        """
+        default_id = self.get_default_main_sibling_user_id(session=session)
+        return default_id if default_id is not None and default_id != user_id else None
+
+    @begin_session
+    def resolve_main_siblings(
+        self,
+        user_id: int | None,
+        groups: dict[int, set[int]],
+        session: Session = INJECTED_SESSION,
+    ) -> dict[int, set[int]]:
+        """For each group of sibling rom ids, the ids that count as main for a user.
+
+        The user's own choice wins. In a group where they have chosen nothing,
+        the default user's choice (see get_default_main_sibling_user_id) stands
+        in for it, so a library curated once reads the same for every user.
+        """
+        default_id = self._default_main_sibling_user(user_id, session)
+        users = {u for u in (user_id, default_id) if u is not None}
+        all_ids = set().union(*groups.values()) if groups else set()
+        if not users or not all_ids:
+            return {key: set() for key in groups}
+        rows = session.execute(
+            select(RomUser.rom_id, RomUser.user_id).where(
+                RomUser.rom_id.in_(all_ids),
+                RomUser.user_id.in_(users),
+                RomUser.is_main_sibling.is_(True),
+            )
+        ).all()
+        own = {rom_id for rom_id, uid in rows if uid == user_id}
+        stand_in = {rom_id for rom_id, uid in rows if uid == default_id}
+        return {key: (ids & own) or (ids & stand_in) for key, ids in groups.items()}
+
     def get_siblings_for_roms(
         self,
         rom_ids: list[int],
@@ -1142,7 +1204,20 @@ class DBRomsHandler(DBBaseHandler):
         for rom_id, sibling, is_main in session.execute(query).all():
             buckets[rom_id].append((sibling, bool(is_main)))
 
-        return buckets
+        # Resolve "main" across the whole group, so a group with no choice by
+        # this user takes the default user's (MAIN_SIBLING_DEFAULT_USER).
+        mains = self.resolve_main_siblings(
+            user_id,
+            {
+                rom_id: {rom_id} | {sibling.id for sibling, _ in sibs}
+                for rom_id, sibs in buckets.items()
+            },
+            session=session,
+        )
+        return {
+            rom_id: [(sibling, sibling.id in mains[rom_id]) for sibling, _ in sibs]
+            for rom_id, sibs in buckets.items()
+        }
 
     @begin_session
     def get_sibling_group_keys(
@@ -1182,12 +1257,14 @@ class DBRomsHandler(DBBaseHandler):
         member_ids = sibling_groups.group_members(session, group_keys.keys())
 
         group_key = sibling_group_key()
+        default_id = self._default_main_sibling_user(user_id, session)
+        default_rom_user = aliased(RomUser) if default_id is not None else None
         hidden_last = (
             case((func.coalesce(RomUser.hidden, false()), 1), else_=0).asc()
             if user_id is not None
             else literal(0)
         )
-        members = (
+        member_rows = (
             select(
                 Rom.id,
                 group_key.label("group_key"),
@@ -1204,6 +1281,11 @@ class DBRomsHandler(DBBaseHandler):
                             region_rank=_region_rank(),
                             fs_name_no_ext=Rom.fs_name_no_ext,
                             rom_id=Rom.id,
+                            default_main_sibling=(
+                                default_rom_user.is_main_sibling
+                                if default_rom_user is not None
+                                else None
+                            ),
                         ),
                     ],
                 )
@@ -1213,7 +1295,17 @@ class DBRomsHandler(DBBaseHandler):
             .outerjoin(
                 RomUser, and_(RomUser.rom_id == Rom.id, RomUser.user_id == user_id)
             )
-            .where(
+        )
+        if default_rom_user is not None:
+            member_rows = member_rows.outerjoin(
+                default_rom_user,
+                and_(
+                    default_rom_user.rom_id == Rom.id,
+                    default_rom_user.user_id == default_id,
+                ),
+            )
+        members = (
+            member_rows.where(
                 Rom.id.in_(member_ids),
                 Rom.missing_from_fs.is_(False),
                 *visibility.clauses(),
@@ -1976,6 +2068,11 @@ class DBRomsHandler(DBBaseHandler):
         base_subquery = base.subquery()
         partition_key = base_subquery.c.group_key
 
+        # Where the user has chosen no main in a group, the default user's
+        # choice (MAIN_SIBLING_DEFAULT_USER) decides, ahead of the fallbacks.
+        default_id = self._default_main_sibling_user(user_id)
+        default_rom_user = aliased(RomUser) if default_id is not None else None
+
         # Only id, the row number and the group sort key flow downstream;
         # wider columns here spill the window's temp-table sort to disk.
         window_order = _representative_order(
@@ -1984,6 +2081,11 @@ class DBRomsHandler(DBBaseHandler):
             region_rank=base_subquery.c.region_rank,
             fs_name_no_ext=base_subquery.c.fs_name_no_ext,
             rom_id=base_subquery.c.id,
+            default_main_sibling=(
+                default_rom_user.is_main_sibling
+                if default_rom_user is not None
+                else None
+            ),
         )
         if user_id:
             # A sibling the visibility filter below drops can't represent
@@ -2023,6 +2125,14 @@ class DBRomsHandler(DBBaseHandler):
             )
             .add_columns(*window_columns)
         )
+        if default_rom_user is not None:
+            window = window.outerjoin(
+                default_rom_user,
+                and_(
+                    base_subquery.c.id == default_rom_user.rom_id,
+                    default_rom_user.user_id == default_id,
+                ),
+            )
         if grouped_only:
             # The base merges into this select, so the join order is set here.
             window = straight_join_on_mysql(window)
