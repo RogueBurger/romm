@@ -44,6 +44,8 @@ UUID_V4_REGEX = re.compile(
 
 LANGUAGES = (
     ("Ar", "Arabic"),
+    ("Ca", "Catalan"),
+    ("Cs", "Czech"),
     ("Da", "Danish"),
     ("De", "German"),
     ("El", "Greek"),
@@ -51,6 +53,7 @@ LANGUAGES = (
     ("Es", "Spanish"),
     ("Fi", "Finnish"),
     ("Fr", "French"),
+    ("Hu", "Hungarian"),
     ("It", "Italian"),
     ("Ja", "Japanese"),
     ("Ko", "Korean"),
@@ -82,6 +85,7 @@ REGIONS = (
     ("I", "Italy"),
     ("J", "Japan"),
     ("K", "Korea"),
+    ("MX", "Mexico"),
     ("NL", "Netherlands"),
     ("NO", "Norway"),
     ("PD", "Public Domain"),
@@ -102,6 +106,8 @@ REGIONS_BY_SHORTCODE = {region[0]: region[1] for region in REGIONS}
 _REGION_BY_ALIAS = {
     **{name.lower(): name for _, name in REGIONS},
     **{code.lower(): name for code, name in REGIONS},
+    # No-Intro's spelling of the UK region
+    "united kingdom": "England",
 }
 
 
@@ -132,6 +138,7 @@ REGION_NAME_TO_PROVIDER_SHORTCODE: dict[str, str] = {
     "Italy": "it",
     "Japan": "jp",
     "Korea": "kr",
+    "Mexico": "mx",
     "Netherlands": "nl",
     "Norway": "no",
     "Russia": "ru",
@@ -261,13 +268,27 @@ _LANGUAGE_BY_ALIAS = {
 }
 
 
+# No-Intro's regional variant of a language ("Pt-BR", "Es-MX", "Fr-CA", "Es-XL"),
+# region in capitals. Case-sensitive: TOSEC's "(en-fr)" lists two languages.
+REGIONAL_LANGUAGE_REGEX = re.compile(r"([A-Z][a-z])-[A-Z]{2}")
+
+# Codes that name a language only inside No-Intro's language list ("(En,De,Tr)").
+# Alone, "(Tr)" marks a translation by dumper convention.
+LISTED_LANGUAGES_BY_SHORTCODE: Final = {"Tr": "Turkish"}
+
+
 def normalize_language(tag: str) -> str | None:
     """Resolve a filename language tag to its canonical LANGUAGES name.
 
     Case-insensitive, so "english", "English" and "ENGLISH" collapse to one
     facet value. Returns None for tags that name no known language.
+    A regional variant with no entry of its own reads as its base language.
     """
-    return _LANGUAGE_BY_ALIAS.get(tag.strip().lower())
+    tag = tag.strip()
+    language = _LANGUAGE_BY_ALIAS.get(tag.lower())
+    if language is None and (variant := REGIONAL_LANGUAGE_REGEX.fullmatch(tag)):
+        language = _LANGUAGE_BY_ALIAS.get(variant[1].lower())
+    return language
 
 
 # Codes only a translation tag uses for its target language ("[T+Eng]",
