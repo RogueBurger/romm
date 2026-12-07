@@ -445,14 +445,19 @@ class FSResourcesHandler(FSHandler):
             for path in (big_path, small_path):
                 await self._discard_file(path)
 
-    def _drop_other_cover_formats(self, cover_dir: Path) -> None:
-        """Remove covers left in another format, since lookups take the first match."""
+    def _drop_other_cover_formats(self, cover_dir: Path, ext: str = "png") -> None:
+        """Remove covers left in another format, since lookups take the first match.
+
+        Args:
+            ext: extension of the cover just written, without the dot
+        """
+        written = f".{ext.lower()}"
         keep = (
-            {".png", ".webp"} if ENABLE_SCHEDULED_CONVERT_IMAGES_TO_WEBP else {".png"}
+            {written, ".webp"} if ENABLE_SCHEDULED_CONVERT_IMAGES_TO_WEBP else {written}
         )
         for size in CoverSize:
             for path in cover_dir.glob(f"{size.value}.*"):
-                if path.suffix not in keep:
+                if path.suffix.lower() not in keep:
                     path.unlink(missing_ok=True)
 
     async def _derive_small_cover(self, entity: Rom | Collection) -> None:
@@ -571,6 +576,10 @@ class FSResourcesHandler(FSHandler):
                     img.save(path_cover_l)
             await asyncio.to_thread(
                 self._write_derived_covers, path_cover_l, path_cover_s
+            )
+            # An upload in another format than the stored cover lands beside it.
+            await asyncio.to_thread(
+                self._drop_other_cover_formats, path_cover_l.parent, file_ext
             )
         except Image.DecompressionBombError as exc:
             raise HTTPException(
