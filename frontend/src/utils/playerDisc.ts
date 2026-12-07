@@ -24,6 +24,7 @@ interface DiscFile {
   id: number;
   file_name: string;
   category?: RomFileCategory | null;
+  is_top_level?: boolean;
 }
 
 // Media uploaded into a folder rom's subdirectory becomes one of the rom's
@@ -61,12 +62,31 @@ export function offersAllDiscs(files: readonly DiscFile[]): boolean {
   return allDiscFiles(files).length > 1;
 }
 
+// A folder can keep extras in a subfolder no category names (e-Reader card
+// scans in cards/), and the API reports those as game files too. Where the
+// folder boots from its top, its game files further down are left out, so
+// one of them cannot sort ahead of the game; variants (translations, hacks)
+// keep their own category and stay.
+function isNestedBesideTopLevelGame<T extends DiscFile>(
+  file: T,
+  bootable: readonly T[],
+): boolean {
+  return (
+    file.is_top_level === false &&
+    isBaseGameFile(file) &&
+    bootable.some((f) => f.is_top_level === true)
+  );
+}
+
 // Falls back to every file when media is all the rom has, so the player is
 // never left with nothing to boot.
 export function bootableFiles<T extends DiscFile>(
   files: readonly T[],
 ): readonly T[] {
-  const bootable = files.filter(isBootableFile);
+  const categorised = files.filter(isBootableFile);
+  const bootable = categorised.filter(
+    (f) => !isNestedBesideTopLevelGame(f, categorised),
+  );
   return bootable.length > 0 ? bootable : files;
 }
 

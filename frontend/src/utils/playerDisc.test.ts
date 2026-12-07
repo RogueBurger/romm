@@ -17,8 +17,8 @@ import {
   streamSwapDiscFiles,
 } from "./playerDisc";
 
-// Only `id`, `file_name` and `category` are read off each file; minimal stubs
-// stand in for RomFileSchema.
+// Only `id`, `file_name`, `category` and, where a test sets it, `is_top_level`
+// are read off each file; minimal stubs stand in for RomFileSchema.
 const file = (
   id: number,
   file_name: string,
@@ -179,6 +179,42 @@ describe("bootableFiles", () => {
     ];
 
     expect(bootableFiles(release)).toEqual(release);
+  });
+
+  it("leaves out game files below a folder that boots from its top", () => {
+    // e-Reader cards kept in "cards/" sort ahead of the cart; the API reports
+    // a file under no category folder as a game file.
+    const card = {
+      ...file(1, "Air Hockey-e (USA) (Strip 1).raw", "game"),
+      is_top_level: false,
+    };
+    const cart = {
+      ...file(2, "e-Reader (USA).gba", "game"),
+      is_top_level: true,
+    };
+
+    expect(bootableFiles([card, cart])).toEqual([cart]);
+    expect(defaultDisc([card, cart])).toBe(2);
+    expect(selectableDiscFiles([card, cart])).toEqual([cart]);
+  });
+
+  it("keeps a nested variant beside a top-level game", () => {
+    const base = { ...file(1, "Game (Japan).gba", "game"), is_top_level: true };
+    const english = {
+      ...file(2, "Game (Japan) [T-En].gba", "translation"),
+      is_top_level: false,
+    };
+
+    expect(bootableFiles([base, english])).toEqual([base, english]);
+  });
+
+  it("keeps nested game files when nothing boots from the top", () => {
+    const discs = [
+      { ...file(1, "Game (Disc 1).chd", "game"), is_top_level: false },
+      { ...file(2, "Game (Disc 2).chd", "game"), is_top_level: false },
+    ];
+
+    expect(bootableFiles(discs)).toEqual(discs);
   });
 });
 
