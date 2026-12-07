@@ -201,7 +201,8 @@ RUN apk upgrade --no-cache && apk add --no-cache \
     lz4-dev \
     make \
     mariadb-connector-c-dev \
-    musl-dev
+    musl-dev \
+    xdelta3
 
 COPY --from=node-stage /usr/local/bin/node /usr/local/bin/
 COPY --from=node-stage /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
