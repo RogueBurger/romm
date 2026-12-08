@@ -460,6 +460,12 @@ SYNC_SSH_KNOWN_HOSTS_PATH: Final[str] = _get_env(
 SYNC_RETROARCH_PSP_SERIAL_MAP: Final[dict[str, str]] = json.loads(
     _get_env("SYNC_RETROARCH_PSP_SERIAL_MAP", "{}")
 )
+# Hold a Cloud Sync upload no ROM owns under its client path, listed and served
+# back, until a ROM it names appears. Off answers 409, which RetroArch retries
+# on every launch.
+SYNC_RETROARCH_HOLD_UNMATCHED: Final[bool] = safe_str_to_bool(
+    _get_env("SYNC_RETROARCH_HOLD_UNMATCHED")
+)
 
 # DEVICE INSTALL
 DEVICE_INSTALL_ENABLED: Final[bool] = safe_str_to_bool(

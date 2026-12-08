@@ -3,8 +3,10 @@
 import asyncio
 import os
 import uuid
+from collections import defaultdict
 from collections.abc import AsyncIterator, Callable, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
+from functools import partial
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
 from urllib.parse import quote, unquote, urlsplit
@@ -12,6 +14,7 @@ from urllib.parse import quote, unquote, urlsplit
 from fastapi import APIRouter, Request, Response, UploadFile, status
 from fastapi.responses import JSONResponse, RedirectResponse
 
+from config import SYNC_RETROARCH_HOLD_UNMATCHED
 from handler.asset_store import remove_save
 from handler.auth.constants import Scope
 from handler.auth.dependencies import get_permissions
@@ -25,7 +28,7 @@ from handler.filesystem import fs_asset_handler, fs_retroarch_sync_handler
 from handler.filesystem.assets_handler import build_asset_file_response
 from handler.filesystem.base_handler import FSHandler
 from handler.scan_handler import scan_screenshot, scan_state
-from handler.sync.retroarch import browser, psp, sync_handler
+from handler.sync.retroarch import browser, held, psp, sync_handler
 from handler.sync.retroarch.device import touch_retroarch_device
 from handler.sync.retroarch.sync_handler import (
     MANIFEST_FILE_NAME,
@@ -118,6 +121,22 @@ async def _request_body(
         yield body
     finally:
         await body.close()
+
+
+@asynccontextmanager
+async def _rewound(body: UploadFile) -> AsyncIterator[UploadFile]:
+    """An already read body from its start, left open for its owner to close."""
+    await body.seek(0)
+    yield body
+
+
+OpenBody = Callable[[], AbstractAsyncContextManager[UploadFile]]
+
+
+def _parse_backup_path(path: str) -> sync_handler.RetroArchBackupPath | None:
+    if SYNC_RETROARCH_HOLD_UNMATCHED:
+        return held.parse_backup_path(path)
+    return sync_handler.parse_backup_path(path)
 
 
 def _can_read_roms(request: Request) -> bool:
@@ -361,6 +380,8 @@ async def _save_state_listing(
 ) -> list[browser.PropfindEntry] | None:
     tree: AssetKind = "saves" if parts[0] == "saves" else "states"
     paths = await sync_handler.list_manifest_paths(user, can_see, tree)
+    if SYNC_RETROARCH_HOLD_UNMATCHED:
+        paths += await held.listed_paths(user, tree, paths)
     clean = "/".join(parts)
 
     if clean in paths:
@@ -410,11 +431,12 @@ async def retroarch_sync_get(request: Request, file_path: str) -> Response:
     if denied:
         return denied
 
-    if backup := sync_handler.parse_backup_path(file_path):
+    if backup := _parse_backup_path(file_path):
         rom = None
         if parsed_backup := sync_handler.parse_retroarch_sync_path(backup.source):
             rom = await _resolve_rom(request, parsed_backup)
-            if not rom:
+            # A held file's backups are kept with the blobs'.
+            if not rom and not SYNC_RETROARCH_HOLD_UNMATCHED:
                 return _empty(status.HTTP_404_NOT_FOUND)
         return _serve(
             fs_retroarch_sync_handler,
@@ -424,9 +446,13 @@ async def retroarch_sync_get(request: Request, file_path: str) -> Response:
 
     if file_path.strip("/") == MANIFEST_FILE_NAME:
         await asyncio.to_thread(touch_retroarch_device, request.user)
+        if SYNC_RETROARCH_HOLD_UNMATCHED:
+            await _adopt_held(request)
         manifest = await sync_handler.build_manifest(
             request.user, _rom_visibility(request)
         )
+        if SYNC_RETROARCH_HOLD_UNMATCHED:
+            manifest = await held.with_held_entries(request.user, manifest)
         return JSONResponse(content=manifest)
 
     blob_path = sync_handler.parse_retroarch_sync_blob_path(file_path)
@@ -464,6 +490,18 @@ async def retroarch_sync_get(request: Request, file_path: str) -> Response:
             status_code=status.HTTP_307_TEMPORARY_REDIRECT,
         )
 
+    response = await _get_stored(request, file_path)
+    if (
+        response.status_code == status.HTTP_404_NOT_FOUND
+        and SYNC_RETROARCH_HOLD_UNMATCHED
+        and (held_file := held.held_file(request.user, file_path))
+    ):
+        return build_asset_file_response(held_file, filename=held_file.name)
+    return response
+
+
+async def _get_stored(request: Request, file_path: str) -> Response:
+    """The save, state or screenshot RomM stores at a client path."""
     parsed = sync_handler.parse_retroarch_sync_path(file_path)
     if not parsed:
         return _empty(status.HTTP_404_NOT_FOUND)
@@ -491,7 +529,7 @@ def _backup_destination(
         return None
     # Only the tail is read, since a reverse proxy may rewrite the host and prefix.
     start = path.rfind(f"/deleted/{source}-")
-    backup = sync_handler.parse_backup_path(path[start + 1 :]) if start >= 0 else None
+    backup = _parse_backup_path(path[start + 1 :]) if start >= 0 else None
     return backup if backup and backup.source == source else None
 
 
@@ -526,6 +564,13 @@ async def _backup_source(
     if not await asyncio.to_thread(source_path.is_file):
         return None
     return source_path, rom
+
+
+def _held_backup_source(request: Request, file_path: str) -> tuple[Path, None] | None:
+    if not SYNC_RETROARCH_HOLD_UNMATCHED:
+        return None
+    held_file = held.held_file(request.user, file_path)
+    return (held_file, None) if held_file else None
 
 
 async def _publish_backup(
@@ -565,7 +610,9 @@ async def retroarch_sync_copy(request: Request, file_path: str) -> Response:
 
     # RetroArch goes on to upload after a 404, which is right whenever nothing
     # would be written over.
-    found = await _backup_source(request, file_path, replaced=True)
+    found = await _backup_source(
+        request, file_path, replaced=True
+    ) or _held_backup_source(request, file_path)
     if not found:
         return _empty(status.HTTP_404_NOT_FOUND)
 
@@ -629,6 +676,26 @@ async def retroarch_sync_put(request: Request, file_path: str) -> Response:
             return _empty(status.HTTP_409_CONFLICT)
         return _empty(status.HTTP_201_CREATED)
 
+    if not SYNC_RETROARCH_HOLD_UNMATCHED:
+        return await _store_upload(request, file_path, partial(_request_body, request))
+
+    # Read once, so an upload RomM cannot file under a ROM can still be held.
+    async with _request_body(request) as body:
+        response = await _store_upload(request, file_path, partial(_rewound, body))
+        if response.status_code != status.HTTP_409_CONFLICT:
+            return response
+        replaced = await held.store(request.user, file_path, body)
+
+    if replaced is None:
+        return response
+    log.info(f"Cloud sync upload {hl(file_path)} held until a ROM matches it")
+    return _empty(status.HTTP_204_NO_CONTENT if replaced else status.HTTP_201_CREATED)
+
+
+async def _store_upload(
+    request: Request, file_path: str, open_body: OpenBody
+) -> Response:
+    """File an upload with the ROM its name points at."""
     parsed = sync_handler.parse_retroarch_sync_path(file_path)
     if not parsed:
         return _empty(status.HTTP_409_CONFLICT)
@@ -668,7 +735,7 @@ async def retroarch_sync_put(request: Request, file_path: str) -> Response:
         screenshot_path = sync_handler.state_screenshot_dir(
             request.user, rom, screenshot_emulator
         )
-        async with _request_body(request) as body:
+        async with open_body() as body:
             if served and await sync_handler.screenshot_sent_back(served, body):
                 return _empty(status.HTTP_204_NO_CONTENT)
             await fs_asset_handler.write_file(
@@ -695,7 +762,7 @@ async def retroarch_sync_put(request: Request, file_path: str) -> Response:
         )
 
     if parsed.kind == "saves":
-        return await _put_save(request, rom, parsed)
+        return await _put_save(request, rom, parsed, open_body)
 
     slot, existing, asset_path, write_file_name, emulator = await asyncio.to_thread(
         sync_handler.state_upload_target, request.user, rom, parsed
@@ -705,7 +772,7 @@ async def retroarch_sync_put(request: Request, file_path: str) -> Response:
     except ValueError:
         return _empty(status.HTTP_409_CONFLICT)
 
-    async with _request_body(request) as body:
+    async with open_body() as body:
         content_hash, is_copy = await sync_handler.check_against_capture(slot, body)
         if is_copy:
             return _empty(status.HTTP_204_NO_CONTENT)
@@ -786,8 +853,10 @@ def _record_state(
     db_state_handler.add_state(state=scanned)
 
 
-async def _put_save(request: Request, rom: Rom, parsed: RetroArchSyncPath) -> Response:
-    async with _request_body(request) as body:
+async def _put_save(
+    request: Request, rom: Rom, parsed: RetroArchSyncPath, open_body: OpenBody
+) -> Response:
+    async with open_body() as body:
         try:
             stored = await sync_handler.store_save(
                 request.user, rom, parsed.emulator, parsed.file_name, body
@@ -817,7 +886,9 @@ async def retroarch_sync_delete(request: Request, file_path: str) -> Response:
         overwrite = _overwrite(request)
         if overwrite is None:
             return _empty(status.HTTP_400_BAD_REQUEST)
-        if found := await _backup_source(request, file_path, replaced=False):
+        if found := await _backup_source(
+            request, file_path, replaced=False
+        ) or _held_backup_source(request, file_path):
             source, rom = found
             published = await _publish_backup(request, rom, backup, source, overwrite)
             if published.status_code >= status.HTTP_400_BAD_REQUEST:
@@ -840,6 +911,18 @@ async def retroarch_sync_delete(request: Request, file_path: str) -> Response:
             await psp.delete_psp_file(request.user, psp_path, _rom_visibility(request))
         return _empty(status.HTTP_204_NO_CONTENT)
 
+    # A held copy goes too, or the manifest would list it again.
+    removed = SYNC_RETROARCH_HOLD_UNMATCHED and await held.remove(
+        request.user, file_path
+    )
+    response = await _delete_stored(request, file_path)
+    if removed and response.status_code == status.HTTP_404_NOT_FOUND:
+        return _empty(status.HTTP_204_NO_CONTENT)
+    return response
+
+
+async def _delete_stored(request: Request, file_path: str) -> Response:
+    """Drop the save, state or screenshot RomM stores at a client path."""
     parsed = sync_handler.parse_retroarch_sync_path(file_path)
     if not parsed:
         return _empty(status.HTTP_404_NOT_FOUND)
@@ -910,6 +993,62 @@ async def retroarch_sync_delete(request: Request, file_path: str) -> Response:
             await fs_asset_handler.remove_file(file_path=state.full_path)
 
     return _empty(status.HTTP_204_NO_CONTENT)
+
+
+# One adoption pass per user at a time, so two devices syncing at once can't
+# file the same held upload twice.
+_adoption_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+
+async def _adopt_held(request: Request) -> None:
+    """File each held upload a ROM now owns with that ROM, never over a stored one.
+
+    A held file whose path already serves the same bytes is dropped; one whose
+    path serves different bytes is moved aside, untouched, for a person to sort.
+    """
+    user = request.user
+    async with _adoption_locks[user.id]:
+        stamp = await held.adoption_stamp(user)
+        # Nothing held, or nothing changed since each held file was last tried.
+        if stamp is None or await held.adoption_tried(user, stamp):
+            return
+        paths = await held.held_paths(user)
+        found = await asyncio.to_thread(held.adoptable, paths, _rom_visibility(request))
+        for path, parsed, rom in found:
+            try:
+                await _adopt_held_file(request, path, parsed, rom)
+            except Exception as exc:  # noqa: BLE001 - a manifest must never fail on it
+                log.warning(f"Cloud sync could not adopt held {hl(path)}: {exc}")
+        if stamp := await held.adoption_stamp(user):
+            await held.remember_adoption(user, stamp)
+
+
+async def _adopt_held_file(
+    request: Request, path: str, parsed: RetroArchSyncPath, rom: Rom
+) -> None:
+    user = request.user
+    held_file = held.held_file(user, path)
+    if held_file is None:
+        return
+
+    stored = await _get_asset(user, rom, parsed)
+    if stored:
+        if await held.same_content(held_file, stored.full_path):
+            await held.remove(user, path)
+            log.info(f"Cloud sync held {hl(path)} already stored, dropped the copy")
+        else:
+            parked = await held.park(user, path)
+            log.warning(
+                f"Cloud sync held {hl(path)} differs from the stored one, moved to {hl(parked)}"
+            )
+        return
+
+    response = await _store_upload(request, path, partial(held.open_body, held_file))
+    if response.status_code < status.HTTP_400_BAD_REQUEST:
+        await held.remove(user, path)
+        log.info(
+            f"Cloud sync adopted held {hl(path)} for {hl(str(rom.name), color=BLUE)}"
+        )
 
 
 @router.api_route("/{file_path:path}", methods=["MKCOL"], include_in_schema=False)
