@@ -2667,13 +2667,12 @@ class DBRomsHandler(DBBaseHandler):
             (file name, owning ROM) pairs, in ROM id order.
         """
         unique = list(dict.fromkeys(prefixes))
-        rows: list[tuple[str, Rom]] = []
+        # Files first, ROMs by id after: joined to `roms` in one query, MariaDB
+        # scans every (wide) ROM row before it filters a file, ~4 s on 15k ROMs.
+        files: list[tuple[str, int]] = []
         for batch in batched(unique, 100, strict=False):
-            rows += session.execute(
-                select(RomFile.file_name, Rom)
-                .join(Rom, Rom.id == RomFile.rom_id)
-                .options(selectinload(Rom.platform))
-                .where(
+            files += session.execute(
+                select(RomFile.file_name, RomFile.rom_id).where(
                     or_(
                         *(
                             RomFile.file_name.istartswith(prefix, autoescape=True)
@@ -2683,6 +2682,18 @@ class DBRomsHandler(DBBaseHandler):
                 )
             ).all()
 
+        roms: dict[int, Rom] = {}
+        for ids in batched(sorted({rom_id for _, rom_id in files}), 1000, strict=False):
+            roms |= {
+                rom.id: rom
+                for rom in session.scalars(
+                    select(Rom)
+                    .options(selectinload(Rom.platform))
+                    .where(Rom.id.in_(ids))
+                )
+            }
+
+        rows = [(file_name, roms[rom_id]) for file_name, rom_id in files]
         return sorted(rows, key=lambda row: (row[1].id, row[0]))
 
     @begin_session
