@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import re
 from collections import defaultdict
@@ -26,6 +27,7 @@ from sqlalchemy import func, select
 
 from handler.database.base_handler import sync_session
 from handler.filesystem import fs_asset_handler, fs_retroarch_sync_handler
+from handler.filesystem.retroarch_sync_handler import BlobFile
 from handler.redis_handler import async_cache
 from handler.sync.retroarch import sync_handler
 from handler.sync.retroarch.emulator_names import core_platforms
@@ -48,6 +50,12 @@ MAX_SEGMENTS = 8
 # Looking held names up costs seconds on a large library, so adoption is tried
 # again only once the library or the held files change, or this long after.
 ADOPTION_RETRY_SECONDS = 60 * 60 * 24
+
+# Walking the held tree costs a round trip per file and folder, seconds on a
+# busy network share, and a manifest reads it several times. Every write to it
+# goes through this module and moves the user's listing generation on, so a
+# cached listing is never read stale; the expiry covers a change made by hand.
+LISTING_SECONDS = 60 * 60
 
 # sync_handler's backup pattern, for held paths its parser turns away.
 _BACKUP_PATH = re.compile(r"deleted/(.+)-([0-9]{6}-[0-9]{6})")
@@ -103,6 +111,8 @@ async def store(user: User, path: str, body: UploadFile) -> bool | None:
         )
     except ValueError, OSError:
         return None
+    finally:
+        await _forget_listing(user)
     return existed
 
 
@@ -115,6 +125,8 @@ async def remove(user: User, path: str) -> bool:
         await fs_retroarch_sync_handler.remove_file(disk_path(user, held))
     except FileNotFoundError, ValueError:
         return False
+    finally:
+        await _forget_listing(user)
     return True
 
 
@@ -126,7 +138,12 @@ async def park(user: User, path: str) -> str:
     """
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
     target = sync_handler.user_blob_path(user, f"{CONFLICTS_CATEGORY}/{stamp}/{path}")
-    await fs_retroarch_sync_handler.move_file_or_folder(disk_path(user, path), target)
+    try:
+        await fs_retroarch_sync_handler.move_file_or_folder(
+            disk_path(user, path), target
+        )
+    finally:
+        await _forget_listing(user)
     return target
 
 
@@ -137,16 +154,48 @@ async def open_body(file: Path) -> AsyncIterator[UploadFile]:
         yield UploadFile(handle, filename=file.name)
 
 
+def _generation_key(user: User) -> str:
+    return f"romm:retroarch_sync:held_generation:{user.id}"
+
+
+async def _forget_listing(user: User) -> None:
+    await async_cache.incr(_generation_key(user))
+
+
+async def held_blobs(user: User) -> list[tuple[AssetKind, BlobFile]]:
+    """Every held file, by the asset root it is under, from cache when nothing changed."""
+    generation = await async_cache.get(_generation_key(user))
+    if isinstance(generation, bytes):
+        generation = generation.decode()
+    # The assets root is in the key: user ids repeat across databases.
+    root_path = fs_retroarch_sync_handler.base_path
+    key = f"romm:retroarch_sync:held_listing:{root_path}:{user.id}:{generation or 0}"
+    if (cached := await async_cache.get(key)) is not None:
+        return [(root, BlobFile(*fields)) for root, *fields in json.loads(cached)]
+
+    blobs = [
+        (root, blob)
+        for root in ASSET_ROOTS
+        for blob in await fs_retroarch_sync_handler.list_blob_files(
+            disk_path(user, root)
+        )
+    ]
+    # A write since `generation` was read files this under a key no one reads.
+    await async_cache.set(
+        key,
+        json.dumps(
+            [(root, blob.relative_path, blob.size, blob.mtime) for root, blob in blobs]
+        ),
+        ex=LISTING_SECONDS,
+    )
+    return blobs
+
+
 async def held_paths(user: User) -> list[str]:
     """Every held client path, sorted."""
-    paths = []
-    for root in ASSET_ROOTS:
-        prefix = disk_path(user, root)
-        paths += [
-            f"{root}/{blob.relative_path}"
-            for blob in await fs_retroarch_sync_handler.list_blob_files(prefix)
-        ]
-    return sorted(paths)
+    return sorted(
+        f"{root}/{blob.relative_path}" for root, blob in await held_blobs(user)
+    )
 
 
 async def _md5(path: str) -> str | None:
@@ -163,19 +212,17 @@ async def with_held_entries(
     listed = {entry["path"] for entry in manifest}
     paths: list[str] = []
     jobs = []
-    for root in ASSET_ROOTS:
-        prefix = disk_path(user, root)
-        for blob in await fs_retroarch_sync_handler.list_blob_files(prefix):
-            path = f"{root}/{blob.relative_path}"
-            if path in listed:
-                continue
-            paths.append(path)
-            jobs.append(
-                (
-                    f"romm:retroarch_sync:held_md5:{user.id}:{path}:{blob.size}:{blob.mtime}",
-                    partial(_md5, f"{prefix}/{blob.relative_path}"),
-                )
+    for root, blob in await held_blobs(user):
+        path = f"{root}/{blob.relative_path}"
+        if path in listed:
+            continue
+        paths.append(path)
+        jobs.append(
+            (
+                f"romm:retroarch_sync:held_md5:{user.id}:{path}:{blob.size}:{blob.mtime}",
+                partial(_md5, disk_path(user, path)),
             )
+        )
 
     digests = await sync_handler.cached_hashes(jobs)
     entries = manifest + [
@@ -265,10 +312,7 @@ async def adoption_stamp(user: User) -> str | None:
     """A digest of the user's held files and the library, or None when nothing is held."""
     blobs = [
         (root, blob.relative_path, blob.size, blob.mtime)
-        for root in ASSET_ROOTS
-        for blob in await fs_retroarch_sync_handler.list_blob_files(
-            disk_path(user, root)
-        )
+        for root, blob in await held_blobs(user)
     ]
     if not blobs:
         return None

@@ -342,3 +342,32 @@ class TestAdoption:
             _add_rom(admin_user, platform, "Unrelated Game")
             _manifest(client)
             assert adoptable.call_count == 3
+
+    def test_a_manifest_reads_the_held_tree_from_cache_until_it_changes(
+        self, client, admin_user: User
+    ):
+        assert _put(client, GOODTOOLS, b"sram") == status.HTTP_201_CREATED
+        _manifest(client)
+        with mock.patch.object(
+            fs_retroarch_sync_handler,
+            "list_blob_files",
+            wraps=fs_retroarch_sync_handler.list_blob_files,
+        ) as walk:
+
+            def held_walks() -> int:
+                return sum("/held/" in call.args[0] for call in walk.call_args_list)
+
+            assert _manifest(client)[GOODTOOLS] == _md5(b"sram")
+            assert held_walks() == 0
+
+            assert _put(client, STATE, b"state") == status.HTTP_201_CREATED
+            assert _manifest(client)[STATE] == _md5(b"state")
+            assert held_walks() > 0
+
+            walked = held_walks()
+            assert (
+                client.delete(f"{BASE}/{GOODTOOLS}", auth=ADMIN_AUTH).status_code
+                == status.HTTP_204_NO_CONTENT
+            )
+            assert GOODTOOLS not in _manifest(client)
+            assert held_walks() > walked
