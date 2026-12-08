@@ -1307,6 +1307,7 @@ class Rom(BaseModel):
         # Defined out-of-line at module scope via column_property
         multi_file: Mapped[bool]
         top_level_file_count: Mapped[int]
+        file_count: Mapped[int]
         is_easyrpg_game: Mapped[bool]
         has_jsdos_bundle: Mapped[bool]
 
@@ -1321,6 +1322,11 @@ class Rom(BaseModel):
     @property
     def has_multiple_files(self) -> bool:
         return self.top_level_file_count > 1
+
+    @property
+    def content_is_zip(self) -> bool:
+        """Whether the content endpoint serves the whole rom as a zip."""
+        return content_is_zip(self.file_count)
 
     @property
     def fs_resources_path(self) -> str:
@@ -1493,6 +1499,14 @@ Rom.top_level_file_count = column_property(
     deferred=True,
 )
 
+Rom.file_count = column_property(
+    select(func.count(RomFile.id))
+    .where(RomFile.rom_id == Rom.id)
+    .correlate_except(RomFile)
+    .scalar_subquery(),
+    deferred=True,
+)
+
 Rom.is_easyrpg_game = column_property(
     _rom_has_present_file(
         RomFile.file_path == _rom_full_path,
@@ -1510,6 +1524,12 @@ Rom.has_jsdos_bundle = column_property(
 )
 
 
+def content_is_zip(file_count: int) -> bool:
+    """Whether the content endpoint zips `file_count` files rather than serving
+    the one file as it is. Every file counts, nested ones too."""
+    return file_count > 1
+
+
 def apply_file_stats(rom: Rom, files: Sequence[RomFile]) -> None:
     """Fill the deferred file-stat columns from an already-loaded file list."""
     top_level = [f for f in files if rom.full_path in (f.full_path, f.file_path)]
@@ -1517,6 +1537,7 @@ def apply_file_stats(rom: Rom, files: Sequence[RomFile]) -> None:
         rom, "multi_file", any(f.file_path != rom.fs_path for f in files)
     )
     set_committed_value(rom, "top_level_file_count", len(top_level))
+    set_committed_value(rom, "file_count", len(files))
     set_committed_value(
         rom,
         "has_soundtrack",

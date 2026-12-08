@@ -5,6 +5,7 @@ from fastapi import status
 from fastapi.testclient import TestClient
 from tests.factories import make_rom
 
+from endpoints.responses import rom as rom_responses
 from handler.database import db_rom_handler
 from models.platform import Platform
 from models.rom import Rom, RomFile, RomFileCategory
@@ -95,6 +96,17 @@ def soundtrack_rom(admin_user: User, platform: Platform) -> Rom:
 
 
 @pytest.fixture
+def patch_store_rom(admin_user: User, platform: Platform) -> Rom:
+    """A folder holding one rom at its top, with its patches and readme nested."""
+    rom = _add_rom(admin_user, platform, "Patched Game (USA)", fs_extension="")
+    file_path = f"{rom.fs_path}/Patched Game (USA)"
+    _add_file(rom, "Patched Game (USA).gb", file_path=file_path)
+    _add_file(rom, "Hack.ips", file_path=f"{file_path}/patch")
+    _add_file(rom, "Hack.txt", file_path=f"{file_path}/readme")
+    return rom
+
+
+@pytest.fixture
 def easyrpg_rom(admin_user: User, platform: Platform) -> Rom:
     """An RPG Maker 2000/2003 game folder, its database named in upper case."""
     rom = _add_rom(admin_user, platform, "rpg_game", fs_extension="")
@@ -167,19 +179,26 @@ def _fetch_one(
         "jsdos_folder_rom",
         "nested_jsdos_rom",
         "missing_jsdos_rom",
+        "patch_store_rom",
     ],
 )
+@pytest.mark.parametrize("multiple_means_zip", [False, True])
 def test_file_stats_match_between_derived_and_sql_paths(
     client: TestClient,
     access_token: str,
     platform: Platform,
     rom_fixture: str,
+    multiple_means_zip: bool,
     request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Pin the two implementations to each other, not to a hardcoded expectation.
 
     `with_files=true` derives the flags in Python; `false` reads the subqueries.
     """
+    monkeypatch.setattr(
+        rom_responses, "HAS_MULTIPLE_FILES_MEANS_ZIP", multiple_means_zip
+    )
     request.getfixturevalue(rom_fixture)
 
     derived = _fetch_one(client, access_token, platform, with_files=True)
@@ -219,6 +238,64 @@ def test_marker_file_flags_need_a_top_level_file(
     rom = _fetch_one(client, access_token, platform, with_files=with_files)
 
     assert rom[field] is expected
+
+
+def _content_is_zip(client: TestClient, access_token: str, rom_id: int) -> bool:
+    response = client.head(
+        f"/api/roms/{rom_id}/content/download",
+        headers={"Authorization": f"Bearer {access_token}"},
+        follow_redirects=False,
+    )
+    assert response.status_code == status.HTTP_200_OK
+    return response.headers["content-type"] == "application/zip"
+
+
+@pytest.mark.parametrize(
+    ("rom_fixture", "upstream"),
+    [
+        ("flat_rom", False),
+        ("folder_rom", True),
+        ("nested_rom", False),
+        ("soundtrack_rom", False),
+        ("patch_store_rom", False),
+        ("jsdos_folder_rom", True),
+    ],
+)
+@pytest.mark.parametrize("multiple_means_zip", [False, True])
+def test_has_multiple_files_follows_the_download_when_set(
+    client: TestClient,
+    access_token: str,
+    platform: Platform,
+    rom_fixture: str,
+    upstream: bool,
+    multiple_means_zip: bool,
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the flag, every response says whether a whole-rom download is a zip;
+    without it, the upstream top-level count, so a folder with nested extras
+    says false although it downloads as a zip."""
+    monkeypatch.setattr(
+        rom_responses, "HAS_MULTIPLE_FILES_MEANS_ZIP", multiple_means_zip
+    )
+    rom = request.getfixturevalue(rom_fixture)
+    is_zip = _content_is_zip(client, access_token, rom.id)
+    expected = is_zip if multiple_means_zip else upstream
+
+    reported = [
+        _fetch_one(client, access_token, platform, with_files=True),
+        _fetch_one(client, access_token, platform, with_files=False),
+    ]
+    for path in (f"/api/roms/{rom.id}", f"/api/roms/{rom.id}/simple"):
+        response = client.get(path, headers={"Authorization": f"Bearer {access_token}"})
+        assert response.status_code == status.HTTP_200_OK
+        reported.append(response.json())
+
+    assert [r["has_multiple_files"] for r in reported] == [expected] * 4
+    # The model's own property is untouched.
+    assert reported[0]["has_nested_single_file"] is (
+        rom_fixture in ("soundtrack_rom", "patch_store_rom")
+    )
 
 
 def test_with_files_query_count_does_not_scale_with_file_count(

@@ -168,6 +168,7 @@ from models.rom import (
     SaveTargetLayout,
     apply_file_stats,
     compute_name_sort_key,
+    content_is_zip,
 )
 from utils import int_or_none, safe_str_to_bool, switch
 from utils.background_tasks import fire_and_forget
@@ -1581,7 +1582,7 @@ async def head_rom_content(
 
     # Serve the file directly in development mode for emulatorjs
     if DEV_MODE:
-        if len(files) == 1:
+        if not content_is_zip(len(files)):
             file = files[0]
             rom_path = f"{LIBRARY_BASE_PATH}/{file.full_path}"
             if not await Path(rom_path).is_file():
@@ -1607,7 +1608,7 @@ async def head_rom_content(
         )
 
     # Otherwise proxy through nginx
-    if len(files) == 1:
+    if not content_is_zip(len(files)):
         return FileRedirectResponse(
             download_path=Path(f"/library/{files[0].full_path}"),
         )
@@ -1734,7 +1735,7 @@ async def get_rom_content(
 
     # Serve the file directly in development mode for emulatorjs
     if DEV_MODE:
-        if len(files) == 1:
+        if not content_is_zip(len(files)):
             file = files[0]
             rom_path = f"{LIBRARY_BASE_PATH}/{file.full_path}"
             if not await Path(rom_path).is_file():
@@ -1812,7 +1813,7 @@ async def get_rom_content(
         )
 
     # Otherwise proxy through nginx
-    if len(files) == 1:
+    if not content_is_zip(len(files)):
         return served(
             FileRedirectResponse(
                 download_path=Path(f"/library/{files[0].full_path}"),
