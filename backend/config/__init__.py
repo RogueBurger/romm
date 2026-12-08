@@ -220,6 +220,11 @@ DISABLE_DOWNLOAD_ENDPOINT_AUTH: Final[bool] = safe_str_to_bool(
 DISABLE_USERPASS_LOGIN: Final[bool] = safe_str_to_bool(
     _get_env("DISABLE_USERPASS_LOGIN")
 )
+# Remember a verified Basic-auth login on the RetroArch Cloud Sync routes for a
+# few minutes, so a sync's dozens of requests don't each pay for bcrypt.
+SYNC_RETROARCH_BASIC_AUTH_CACHE: Final[bool] = safe_str_to_bool(
+    _get_env("SYNC_RETROARCH_BASIC_AUTH_CACHE")
+)
 
 # EMAIL, for notification channels and password reset links; off until a host and a sender are set
 SMTP_HOST: Final[str] = _get_env("SMTP_HOST", "")
