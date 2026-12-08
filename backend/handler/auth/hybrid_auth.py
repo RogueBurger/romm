@@ -1,4 +1,9 @@
 import asyncio
+import hashlib
+import hmac
+import json
+import threading
+import time
 from datetime import datetime, timezone
 from typing import NamedTuple
 
@@ -7,7 +12,7 @@ from fastapi.security.http import HTTPBasic
 from starlette.authentication import AuthCredentials, AuthenticationBackend
 from starlette.requests import HTTPConnection
 
-from config import KIOSK_MODE
+from config import KIOSK_MODE, ROMM_AUTH_SECRET_KEY, SYNC_RETROARCH_BASIC_AUTH_CACHE
 from handler.auth.base_handler import auth_handler, oauth_handler
 from handler.database import (
     db_client_token_handler,
@@ -60,6 +65,60 @@ def _basic_auth_user(username: str, password: str) -> User | None:
     return user
 
 
+# RetroArch's WebDAV client sends Basic auth on every request of a sync, and
+# bcrypt costs ~0.2 s each. A verified login is remembered briefly as a keyed
+# digest of the username, the password and the stored hash: the password itself
+# is never kept, and a changed password no longer matches. The user row is read
+# on every request, so a disabled user is refused at once and the role and
+# scopes are always current.
+SYNC_PATH_PREFIX = "/api/sync/retroarch/"
+BASIC_AUTH_CACHE_SECONDS = 5 * 60
+_BASIC_AUTH_CACHE_MAX = 1024
+
+_verified_logins: dict[bytes, float] = {}
+_verified_logins_lock = threading.Lock()
+
+
+def _login_digest(username: str, password: str, hashed_password: str) -> bytes:
+    message = json.dumps([username, password, hashed_password]).encode()
+    return hmac.new(ROMM_AUTH_SECRET_KEY.encode(), message, hashlib.sha256).digest()
+
+
+def _remember_login(digest: bytes) -> None:
+    now = time.monotonic()
+    with _verified_logins_lock:
+        if len(_verified_logins) >= _BASIC_AUTH_CACHE_MAX:
+            for stale in [d for d, expiry in _verified_logins.items() if expiry <= now]:
+                del _verified_logins[stale]
+            if len(_verified_logins) >= _BASIC_AUTH_CACHE_MAX:
+                _verified_logins.clear()
+        _verified_logins[digest] = now + BASIC_AUTH_CACHE_SECONDS
+
+
+def _remembered(digest: bytes) -> bool:
+    with _verified_logins_lock:
+        expiry = _verified_logins.get(digest)
+    return expiry is not None and expiry > time.monotonic()
+
+
+def _cached_basic_auth_user(username: str, password: str) -> User | None:
+    """`_basic_auth_user`, skipping bcrypt for a login verified in the last few minutes."""
+    user = db_user_handler.get_user_by_username(username)
+    if (
+        user is not None
+        and user.enabled
+        and user.hashed_password
+        and _remembered(_login_digest(username, password, user.hashed_password))
+    ):
+        user.set_last_active()
+        return user
+
+    user = _basic_auth_user(username, password)
+    if user is not None and user.hashed_password:
+        _remember_login(_login_digest(username, password, user.hashed_password))
+    return user
+
+
 class HybridAuthBackend(AuthenticationBackend):
     async def authenticate(
         self, conn: HTTPConnection
@@ -90,8 +149,14 @@ class HybridAuthBackend(AuthenticationBackend):
 
                 # bcrypt takes ~250ms, which would stall every request on the
                 # event loop; WebDAV clients send Basic auth on each request.
+                check = (
+                    _cached_basic_auth_user
+                    if SYNC_RETROARCH_BASIC_AUTH_CACHE
+                    and conn.scope.get("path", "").startswith(SYNC_PATH_PREFIX)
+                    else _basic_auth_user
+                )
                 user = await asyncio.to_thread(
-                    _basic_auth_user, credentials.username, credentials.password
+                    check, credentials.username, credentials.password
                 )
                 if user is None:
                     return None
