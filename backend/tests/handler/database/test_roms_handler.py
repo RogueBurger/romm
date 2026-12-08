@@ -262,6 +262,47 @@ class TestGetRomsByFileNamePrefixes:
             db_rom_handler.get_roms_by_file_name_prefixes(["test%", "test_rom_"]) == []
         )
 
+    def test_pairs_each_file_with_its_rom_and_platform(
+        self, rom: Rom, second_rom: Rom, rom_file: RomFile, platform: Platform
+    ):
+        for owner, file_name in ((rom, "test_rom.bin"), (second_rom, "test_rom_2.zip")):
+            db_rom_handler.add_rom_file(
+                RomFile(
+                    rom_id=owner.id,
+                    file_name=file_name,
+                    file_path=owner.fs_path,
+                    file_size_bytes=1,
+                )
+            )
+
+        rows = db_rom_handler.get_roms_by_file_name_prefixes(
+            ["test_rom.", "TEST_ROM_2."]
+        )
+
+        assert [(file_name, owner.id) for file_name, owner in rows] == [
+            ("test_rom.bin", rom.id),
+            ("test_rom.zip", rom.id),
+            ("test_rom_2.zip", second_rom.id),
+        ]
+        assert {owner.platform.slug for _, owner in rows} == {platform.slug}
+
+    def test_filters_files_without_joining_roms(self, rom: Rom, rom_file: RomFile):
+        """Joined to `roms`, MariaDB scans every wide ROM row first (~4 s on live)."""
+        statements: list[str] = []
+
+        def record(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(sync_engine, "before_cursor_execute", record)
+        try:
+            db_rom_handler.get_roms_by_file_name_prefixes(["test_rom."])
+        finally:
+            event.remove(sync_engine, "before_cursor_execute", record)
+
+        file_queries = [s for s in statements if "rom_files" in s]
+        assert file_queries
+        assert not any("JOIN roms" in s for s in file_queries)
+
 
 class TestGetRomsByFsNamesNoExt:
     def test_matches_a_name_in_another_case(self, rom: Rom):
