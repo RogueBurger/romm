@@ -222,6 +222,13 @@ DISABLE_CSRF_PROTECTION: Final[bool] = safe_str_to_bool(
 DISABLE_DOWNLOAD_ENDPOINT_AUTH: Final[bool] = safe_str_to_bool(
     _get_env("DISABLE_DOWNLOAD_ENDPOINT_AUTH")
 )
+# Report a rom's `has_multiple_files` in the API as "the content endpoint serves
+# the whole rom as a zip". Off reports more than one top-level file, which says
+# false for a folder holding one rom plus nested extras, although the download
+# is still a zip; clients that name the file from the flag then lose `.zip`.
+HAS_MULTIPLE_FILES_MEANS_ZIP: Final[bool] = safe_str_to_bool(
+    _get_env("HAS_MULTIPLE_FILES_MEANS_ZIP")
+)
 DISABLE_USERPASS_LOGIN: Final[bool] = safe_str_to_bool(
     _get_env("DISABLE_USERPASS_LOGIN")
 )

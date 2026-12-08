@@ -9,12 +9,14 @@ from fastapi import Request
 from pydantic import (
     ConfigDict,
     Field,
+    ModelWrapValidatorHandler,
     ValidationInfo,
     computed_field,
     field_validator,
     model_validator,
 )
 
+from config import HAS_MULTIPLE_FILES_MEANS_ZIP
 from endpoints.responses.assets import (
     HIDDEN_ASSET_ANNOTATIONS,
     SaveSchema,
@@ -547,7 +549,7 @@ class RomSchema(BaseModel):
     has_nested_single_file: bool
     """True for a folder holding exactly one top-level file."""
     has_multiple_files: bool
-    """True when more than one file or folder sits at the top level."""
+    """True when more than one file or folder sits at the top level. With `HAS_MULTIPLE_FILES_MEANS_ZIP`, true when a download of the whole rom is a zip."""
     is_easyrpg_game: bool
     """True for an RPG Maker 2000 or 2003 game: a folder containing an `rpg_rt.ldb` database."""
     has_jsdos_bundle: bool
@@ -620,6 +622,18 @@ class RomSchema(BaseModel):
     @classmethod
     def from_orm_with_request(cls, db_rom: Rom, _request: Request) -> RomSchema:
         return cls.model_validate(db_rom)
+
+    # Clients name a download from this flag, so it follows what the content
+    # endpoint serves; the model's own property stays as upstream has it.
+    @model_validator(mode="wrap")
+    @classmethod
+    def multiple_files_from_content(
+        cls, data: Any, handler: ModelWrapValidatorHandler[RomSchema]
+    ) -> RomSchema:
+        schema = handler(data)
+        if HAS_MULTIPLE_FILES_MEANS_ZIP and isinstance(data, Rom):
+            schema.has_multiple_files = data.content_is_zip
+        return schema
 
     @field_validator("alternative_names")
     def sort_alternative_names(cls, v: list[str]) -> list[str]:
